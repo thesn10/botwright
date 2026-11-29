@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-11-29
+
 ### Added
 
 - `HyperSyncBackfill::block_fields` selects the block columns HyperSync returns next to the logs
