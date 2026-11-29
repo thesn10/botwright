@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `HyperSyncBackfill::block_fields` selects the block columns HyperSync returns next to the logs
+  (default `Number` and `Timestamp`; an empty selection leaves `Log::block_timestamp` unset and
+  shrinks every page). Re-exports `HyperSyncBlockField`, `HyperSyncRequestStats` and
+  `HyperSyncStreamSummary` for `HyperSyncStreamObserver` implementations.
+
 ### Changed
 
 - `#[non_exhaustive]`: add non exhaustive attributes to structs and enums which might get new fields 

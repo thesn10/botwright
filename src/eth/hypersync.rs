@@ -26,6 +26,7 @@ pub struct HyperSyncBackfill {
     client: Arc<hypersync_client::Client>,
     config: StreamConfig,
     log_fields: Option<Vec<LogField>>,
+    block_fields: Option<Vec<BlockField>>,
     observer: Option<Arc<dyn StreamObserver>>,
     rpc: RpcBackfill,
 }
@@ -45,6 +46,7 @@ impl HyperSyncBackfill {
             client: Arc::new(client),
             config: StreamConfig::default(),
             log_fields: None,
+            block_fields: None,
             observer: None,
             rpc: RpcBackfill::default(),
         }
@@ -108,6 +110,14 @@ impl HyperSyncBackfill {
         ])
     }
 
+    /// Selects which block fields HyperSync returns next to the logs; defaults to `Number` and
+    /// `Timestamp`, which fills [`Log::block_timestamp`]. An empty selection returns no blocks, so
+    /// pages are smaller and `block_timestamp` stays unset.
+    pub fn block_fields(mut self, fields: impl IntoIterator<Item = BlockField>) -> Self {
+        self.block_fields = Some(fields.into_iter().collect());
+        self
+    }
+
     /// Reports per-request and progress metrics from the HyperSync stream to `observer`.
     pub fn observer(mut self, observer: Arc<dyn StreamObserver>) -> Self {
         self.observer = Some(observer);
@@ -131,7 +141,13 @@ impl HyperSyncBackfill {
 
         let indexed: Pin<Box<dyn Stream<Item = Result<Vec<Log>, CollectorError>> + Send>> =
             if from < indexed_end {
-                let query = query(&filter, from, indexed_end, self.log_fields.as_deref())?;
+                let query = query(
+                    &filter,
+                    from,
+                    indexed_end,
+                    self.log_fields.as_deref(),
+                    self.block_fields.as_deref(),
+                )?;
                 self.open_stream(query).await?
             } else {
                 Box::pin(stream::empty())
@@ -205,6 +221,7 @@ fn query(
     from: u64,
     to_excl: u64,
     log_fields: Option<&[LogField]>,
+    block_fields: Option<&[BlockField]>,
 ) -> Result<Query, CollectorError> {
     let selected: Vec<LogField> = log_fields.map_or_else(
         || LogField::all().into_iter().collect(),
@@ -215,7 +232,10 @@ fn query(
         .to_block_excl(to_excl)
         .where_logs(log_filter(filter)?)
         .select_log_fields(selected)
-        .select_block_fields([BlockField::Number, BlockField::Timestamp]))
+        .select_block_fields(block_fields.map_or_else(
+            || vec![BlockField::Number, BlockField::Timestamp],
+            <[_]>::to_vec,
+        )))
 }
 
 fn page(response: QueryResponse) -> Result<Vec<Log>, CollectorError> {
@@ -388,10 +408,25 @@ mod tests {
             10,
             20,
             Some(&[LogField::Address, LogField::Data]),
+            None,
         )
         .unwrap();
         assert!(q.field_selection.log.contains(&LogField::Address));
         assert!(q.field_selection.log.contains(&LogField::Data));
         assert!(!q.field_selection.log.contains(&LogField::BlockHash));
+    }
+
+    #[test]
+    fn query_selects_block_number_and_timestamp_unless_configured() {
+        let default = query(&Filter::new(), 10, 20, None, None).unwrap();
+        assert!(
+            default
+                .field_selection
+                .block
+                .contains(&BlockField::Timestamp)
+        );
+
+        let none = query(&Filter::new(), 10, 20, None, Some(&[])).unwrap();
+        assert!(none.field_selection.block.is_empty());
     }
 }

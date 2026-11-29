@@ -48,8 +48,10 @@ pub use bundle::{Bundle, BundleAction, BundleExecutor};
 pub use hypersync::HyperSyncBackfill;
 #[cfg(feature = "hypersync")]
 pub use hypersync_client::{
-    StreamConfig as HyperSyncStreamConfig, StreamMetrics as HyperSyncStreamMetrics,
-    StreamObserver as HyperSyncStreamObserver, net_types::LogField as HyperSyncLogField,
+    RequestStats as HyperSyncRequestStats, StreamConfig as HyperSyncStreamConfig,
+    StreamMetrics as HyperSyncStreamMetrics, StreamObserver as HyperSyncStreamObserver,
+    StreamSummary as HyperSyncStreamSummary, net_types::BlockField as HyperSyncBlockField,
+    net_types::LogField as HyperSyncLogField,
 };
 pub use logs::{LogBackfill, LogCollector, LogCursor, LogEvent, RpcBackfill};
 #[cfg(feature = "mempool")]
