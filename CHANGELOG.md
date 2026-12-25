@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A `LogCollector` that reconnects (or lags) while the node is still behind the block to backfill
+  from no longer drops the gap: once the node reaches that block it backfills and reports
+  `GapFilled`. A `start_block` ahead of the node now does the same, also on the first connect.
+
 ## [0.1.6] - 2026-12-25
 
 ### Security

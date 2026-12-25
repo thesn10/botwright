@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use botwright::eth::alloy::primitives::{Address, B256, LogData};
-use botwright::eth::alloy::rpc::types::Log;
+use botwright::eth::alloy::rpc::types::{Header, Log};
 use botwright::eth::{BlockCollector, ChainEvent, Filter, LogCollector, LogCursor, LogEvent};
 use botwright::{Collector, CollectorError, Item};
 use futures::{Stream, StreamExt, TryStream, TryStreamExt, future, stream};
@@ -23,6 +23,7 @@ const LOST: u64 = 101;
 const AFTER: u64 = 102;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const QUIET: Duration = Duration::from_millis(500);
 
 #[tokio::test]
 async fn logs_of_an_outage_arrive_when_the_node_is_back_at_once() {
@@ -74,6 +75,257 @@ async fn mempool_stream_ends_when_the_connection_breaks() {
         .unwrap();
     cut.send(()).unwrap();
     assert!(ends(live).await);
+}
+
+#[tokio::test]
+async fn gap_waits_for_a_node_behind_the_cursor() {
+    let resumed = resumed_items(&[LOST - 1]).await;
+    assert_eq!(resumed, caught_up());
+}
+
+#[tokio::test]
+async fn gap_survives_a_break_before_the_node_caught_up() {
+    let resumed = resumed_items(&[LOST - 1, LOST - 1]).await;
+    assert_eq!(resumed, caught_up());
+}
+
+#[tokio::test]
+async fn node_at_the_cursor_reports_the_gap_once() {
+    let resumed = resumed_items(&[AFTER]).await;
+    assert_eq!(resumed, caught_up());
+}
+
+#[tokio::test]
+async fn start_block_ahead_of_the_node_reports_the_gap_once_reached() {
+    let (url, _cuts) = start_lagging_node(vec![LOST - 1]).await;
+    let collector = LogCollector::ws("logs", url, Filter::new()).start_block(LOST);
+
+    let items = quiet(connect(&collector, None).await).await;
+    let filled: Vec<&Seen> = items
+        .iter()
+        .filter(|i| matches!(i, Seen::Filled(..)))
+        .collect();
+    assert_eq!(filled, [&Seen::Filled(LOST, AFTER)]);
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    Log(u64, u64),
+    Filled(u64, u64),
+}
+
+/// Everything after the first log of `LOST`: its second log, the next block, one report.
+fn caught_up() -> Vec<Seen> {
+    vec![
+        Seen::Log(LOST, 1),
+        Seen::Log(AFTER, 0),
+        Seen::Filled(LOST, AFTER),
+    ]
+}
+
+/// Sorted items of the last connection; every earlier one is cut after it went quiet.
+async fn resumed_items(heads: &[u64]) -> Vec<Seen> {
+    let all = std::iter::once(LOST).chain(heads.iter().copied()).collect();
+    let (url, mut cuts) = start_lagging_node(all).await;
+    let collector = LogCollector::ws("logs", url, Filter::new());
+    let mut live = Box::pin(cursors(connect(&collector, None).await));
+    let last = live.next().await.unwrap();
+    cuts.remove(0).send(()).unwrap();
+    assert_eq!(live.count().await, 0);
+
+    // Connections before the last one deliver nothing and are cut while the node still lags
+    let lagging = cuts.drain(..heads.len() - 1);
+    stream::iter(lagging)
+        .then(|cut| async {
+            let items = connect(&collector, Some(last)).await;
+            let mut items = Box::pin(items.into_stream());
+            let early = tokio::time::timeout(QUIET, items.next()).await;
+            assert!(early.is_err(), "nothing to deliver yet");
+            cut.send(()).unwrap();
+        })
+        .count()
+        .await;
+
+    let mut items = quiet(connect(&collector, Some(last)).await).await;
+    items.sort();
+    items
+}
+
+/// Everything a stream delivers until it stays quiet.
+async fn quiet(
+    items: impl TryStream<Ok = Item<LogEvent, LogCursor>, Error = CollectorError> + Send,
+) -> Vec<Seen> {
+    stream::unfold(Box::pin(items.into_stream()), |mut items| async move {
+        let item = tokio::time::timeout(QUIET, items.next()).await.ok()??;
+        Some((seen(item.unwrap()), items))
+    })
+    .collect()
+    .await
+}
+
+fn seen(item: Item<LogEvent, LogCursor>) -> Seen {
+    match item {
+        Item::Event {
+            cursor: Some(cursor),
+            ..
+        } => Seen::Log(cursor.block, cursor.log_index),
+        Item::GapFilled { from, to } => Seen::Filled(from, to),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// One connection per entry of `heads`; a first one at `LOST` delivers the first log live.
+async fn start_lagging_node(heads: Vec<u64>) -> (String, Vec<oneshot::Sender<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (cuts, ends): (Vec<_>, Vec<_>) = heads.iter().map(|_| oneshot::channel::<()>()).unzip();
+
+    let count = heads.len();
+    tokio::spawn(async move {
+        stream::iter(heads.into_iter().zip(ends).enumerate())
+            .then(|(nth, (head, end))| {
+                let listener = &listener;
+                async move {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let role = match nth {
+                        0 if head == LOST => Role::Live,
+                        _ if nth + 1 == count => Role::Advancing,
+                        _ => Role::Stuck,
+                    };
+                    serve_lagging(socket, role, head, end).await;
+                }
+            })
+            .count()
+            .await;
+    });
+    (url, cuts)
+}
+
+/// What the node does once the logs are subscribed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Pushes the block and first log of `LOST`.
+    Live,
+    /// Stays at its head.
+    Stuck,
+    /// Moves on up to `AFTER`.
+    Advancing,
+}
+
+async fn serve_lagging(socket: TcpStream, role: Role, head: u64, end: oneshot::Receiver<()>) {
+    let (sink, requests) = accept_async(socket).await.unwrap().split();
+    let mut node = LaggingNode {
+        role,
+        head,
+        subscribed: false,
+    };
+
+    let answers = requests
+        .take_until(end)
+        .try_filter_map(|message| async move { Ok(message.into_text().ok()) })
+        .try_filter(|text| future::ready(!text.is_empty()))
+        .map_ok(move |text| {
+            let messages = node.answer(&serde_json::from_str(&text).unwrap());
+            stream::iter(messages.into_iter().map(Ok))
+        })
+        .try_flatten();
+
+    let _ = answers.forward(sink).await;
+}
+
+struct LaggingNode {
+    role: Role,
+    head: u64,
+    /// Set between the log subscription and the head request that follows it.
+    subscribed: bool,
+}
+
+impl LaggingNode {
+    fn answer(&mut self, request: &Value) -> Vec<Message> {
+        let params = &request["params"];
+        let method = request["method"].as_str().unwrap();
+        let result = match method {
+            "eth_subscribe" if params[0] == "logs" => json!("0x2"),
+            "eth_subscribe" => json!("0x1"),
+            "eth_blockNumber" => json!(format!("{:#x}", self.head)),
+            "eth_getBlockByNumber" => block_json(number(&params[0])),
+            "eth_getLogs" => json!(lagging_logs(&params[0], self.head)),
+            method => panic!("unexpected request {method}"),
+        };
+        let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+
+        // The answered head is still the old one, so the client sees the node behind first
+        let moves = self.subscribed && method == "eth_blockNumber";
+        let pushed = if moves { self.move_on() } else { Vec::new() };
+        self.subscribed = !moves && (self.subscribed || params[0] == "logs");
+
+        std::iter::once(response)
+            .chain(pushed)
+            .map(|message| Message::text(message.to_string()))
+            .collect()
+    }
+
+    fn move_on(&mut self) -> Vec<Value> {
+        match self.role {
+            Role::Live => vec![
+                notification("0x1", json!(header(LOST))),
+                notification("0x2", json!(log_at(LOST, 0))),
+            ],
+            Role::Stuck => Vec::new(),
+            Role::Advancing => {
+                let blocks = (self.head + 1).max(LOST)..=AFTER;
+                self.head = AFTER;
+                blocks
+                    .map(|n| notification("0x1", json!(header(n))))
+                    .collect()
+            }
+        }
+    }
+}
+
+fn number(value: &Value) -> u64 {
+    let hex = value.as_str().unwrap().trim_start_matches("0x");
+    u64::from_str_radix(hex, 16).unwrap()
+}
+
+fn block_json(number: u64) -> Value {
+    let mut block = json!(header(number));
+    block["transactions"] = json!([]);
+    block["uncles"] = json!([]);
+    block
+}
+
+fn notification(subscription: &str, result: Value) -> Value {
+    let params = json!({"subscription": subscription, "result": result});
+    json!({"jsonrpc": "2.0", "method": "eth_subscription", "params": params})
+}
+
+fn header(number: u64) -> Header {
+    let mut header: Header = Header {
+        hash: B256::with_last_byte(number as u8),
+        ..Default::default()
+    };
+    header.inner.number = number;
+    header.inner.parent_hash = B256::with_last_byte(number as u8 - 1);
+    header
+}
+
+/// Two logs in `LOST`, one in `AFTER`, as far as the node's `head` reaches.
+fn lagging_logs(filter: &Value, head: u64) -> Vec<Log> {
+    let range = number(&filter["fromBlock"])..=number(&filter["toBlock"]).min(head);
+
+    [(LOST, 0), (LOST, 1), (AFTER, 0)]
+        .into_iter()
+        .filter(|(block, _)| range.contains(block))
+        .map(|(block, index)| log_at(block, index))
+        .collect()
+}
+
+fn log_at(block: u64, index: u64) -> Log {
+    Log {
+        log_index: Some(index),
+        ..log(block)
+    }
 }
 
 /// How the node answers the first connection attempt after the outage.

@@ -415,6 +415,8 @@ impl<N: Network, B: LogBackfill<N>> LogCollector<N, B> {
 struct Delivered {
     blocks: BTreeMap<u64, (B256, Vec<Log>)>,
     newest: u64,
+    /// Start of a gap the node has not reached yet, kept until it is filled.
+    awaiting: Option<u64>,
 }
 
 impl Delivered {
@@ -452,6 +454,7 @@ struct LogState<N: Network, B> {
     backfill: Arc<B>,
     depth: u64,
     delivered: Arc<Mutex<Delivered>>,
+    recent: Recent,
     gap: Option<Gap>,
     floor: u64,
     repair_from: Option<u64>,
@@ -501,6 +504,25 @@ impl<N: Network, B: LogBackfill<N>> LogState<N, B> {
         ))
     }
 
+    /// Backfills `from..=head`, or waits for the head follower while the node is behind `from`.
+    fn fill_from(&mut self, from: u64, head: u64) {
+        let from = {
+            let mut delivered = self.delivered.lock().expect("lock");
+            let from = delivered.awaiting.map_or(from, |waiting| waiting.min(from));
+            if head < from {
+                delivered.awaiting = Some(from);
+            }
+            from
+        };
+        if head >= from {
+            self.open_gap(from, head);
+        } else {
+            // The follower skips blocks it knows, so forget those the node has yet to reach again
+            let mut recent = self.recent.lock().expect("lock");
+            recent.retain(|block| block.number <= head);
+        }
+    }
+
     fn open_gap(&mut self, from: u64, to: u64) {
         let pages = self.pages(from, to);
         self.gap = Some(Gap { from, to, pages });
@@ -516,6 +538,7 @@ impl<N: Network, B: LogBackfill<N>> LogState<N, B> {
             gap.to = head;
             self.gap = Some(gap);
         } else {
+            self.delivered.lock().expect("lock").awaiting = None;
             self.queued.push_back(Item::GapFilled {
                 from: gap.from,
                 to: gap.to,
@@ -528,9 +551,7 @@ impl<N: Network, B: LogBackfill<N>> LogState<N, B> {
         let from = self.last.map_or(self.floor, |last| last.block);
         let head = self.provider.get_block_number().await.map_err(transport)?;
         tracing::info!(missed, from, head, "log subscription lagged, backfilling");
-        if head >= from {
-            self.open_gap(from, head);
-        }
+        self.fill_from(from, head);
         Ok(())
     }
 
@@ -541,16 +562,20 @@ impl<N: Network, B: LogBackfill<N>> LogState<N, B> {
                 ..
             } => {
                 let (number, hash) = (header.number(), header.hash());
-                let stale = {
+                let (stale, reached) = {
                     let mut delivered = self.delivered.lock().expect("lock");
                     delivered.advance(number, self.depth);
-                    delivered
+                    let stale = delivered
                         .blocks
                         .get(&number)
-                        .is_some_and(|(h, _)| *h != hash)
+                        .is_some_and(|(h, _)| *h != hash);
+                    (stale, delivered.awaiting.filter(|from| number >= *from))
                 };
                 if stale {
                     self.remove_block(number, None);
+                }
+                if let Some(from) = reached {
+                    self.open_gap(from, number);
                 }
             }
             Item::Event {
@@ -759,14 +784,15 @@ where
             backfill: Arc::clone(&self.backfill),
             depth: self.chain.max_reorg_depth,
             delivered: Arc::clone(&self.delivered),
+            recent: Arc::clone(&self.recent),
             gap: None,
             floor: from.unwrap_or(origin),
             repair_from: None,
             queued: VecDeque::new(),
             last: resume,
         };
-        if let Some(from) = from.filter(|from| head >= *from) {
-            state.open_gap(from, head);
+        if let Some(from) = from {
+            state.fill_from(from, head);
         }
         Ok(stream::try_unfold(state, |mut state| async move {
             let item = state.next_item().await?;
@@ -777,8 +803,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::BlockCursor;
     use super::super::alloy::primitives::{Address, LogData, U64};
     use super::super::alloy::providers::ProviderBuilder;
+    use super::super::alloy::rpc::types::Header;
     use super::super::alloy::transports::mock::Asserter;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -812,6 +840,7 @@ mod tests {
             backfill: Arc::new(backfill),
             depth: 64,
             delivered: Arc::default(),
+            recent: Recent::default(),
             gap: None,
             floor: 0,
             repair_from: None,
@@ -1067,6 +1096,78 @@ mod tests {
             ]
         );
         assert_eq!(*state.backfill.requests.lock().unwrap(), vec![(4, 6)]);
+        assert!(node.read_q().is_empty());
+    }
+
+    fn block(number: u64, hash: u8) -> Result<ChainItem<Header>, CollectorError> {
+        let mut header: Header = Header {
+            hash: B256::repeat_byte(hash),
+            ..Default::default()
+        };
+        header.inner.number = number;
+        let cursor = BlockCursor {
+            number,
+            hash: header.hash,
+        };
+        Ok(Item::new(ChainEvent::Block(header), cursor))
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_waits_for_a_node_behind_the_last_block() {
+        let node = Asserter::new();
+        node.push_success(&U64::from(3));
+        node.push_success(&U64::from(4));
+        let backfill = Scripted::new(vec![vec![vec![log(4, 0xa, 3, false)]]]);
+        let mut state = state_with(Vec::new(), &node, backfill);
+        state.added(log(4, 0xa, 3, false));
+
+        state.refill(7).await.unwrap();
+        state.heads = Box::pin(stream::iter([block(4, 0xa)]));
+
+        assert_eq!(
+            steps(&mut state).await,
+            vec![Step::Added(3), Step::Filled(4, 4)]
+        );
+        assert!(node.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiting_gap_is_filled_from_the_chain_that_reaches_it() {
+        let node = Asserter::new();
+        node.push_success(&U64::from(3));
+        canonical(&node, 4, vec![log(4, 0xc, 5, false)]);
+        node.push_success(&U64::from(4));
+        let backfill = Scripted::new(vec![vec![vec![log(4, 0xc, 5, false)]]]);
+        let mut state = state_with(Vec::new(), &node, backfill);
+        state.added(log(4, 0xa, 3, false));
+
+        state.refill(7).await.unwrap();
+        let ancestor = BlockCursor {
+            number: 3,
+            hash: B256::repeat_byte(1),
+        };
+        let dropped = BlockCursor {
+            number: 4,
+            hash: B256::repeat_byte(0xa),
+        };
+        let reorg = ChainEvent::Reorg {
+            common_ancestor: ancestor,
+            dropped: vec![dropped],
+        };
+        state.heads = Box::pin(stream::iter([
+            Ok(Item::new(reorg, ancestor)),
+            block(4, 0xc),
+        ]));
+
+        assert_eq!(
+            steps(&mut state).await,
+            vec![
+                Step::Added(3),
+                Step::Removed(3),
+                Step::Added(5),
+                Step::Filled(4, 4)
+            ]
+        );
         assert!(node.read_q().is_empty());
     }
 
