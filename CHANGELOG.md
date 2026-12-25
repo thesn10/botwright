@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` is required in at least 1.0.157 (`bundles`, `telegram`, `test-util`), which fixes
+  RUSTSEC-2026-0649, -0650 and -0659.
+
 ### Fixed
 
 - `ProviderSource::ws` no longer lets alloy reconnect once on its own. alloy tried one reconnect
