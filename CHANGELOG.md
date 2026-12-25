@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-25
+
 ### Security
 
 - `serde_json` is required in at least 1.0.157 (`bundles`, `telegram`, `test-util`), which fixes
