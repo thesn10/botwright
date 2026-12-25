@@ -2,6 +2,9 @@ use std::fmt;
 
 use super::alloy::network::{Ethereum, Network};
 use super::alloy::providers::{DynProvider, Identity, Provider, ProviderBuilder, WsConnect};
+use super::alloy::pubsub::{ConnectionHandle, PubSubConnect};
+use super::alloy::rpc::client::ClientBuilder;
+use super::alloy::transports::{TransportErrorKind, TransportResult};
 use super::transport;
 use crate::CollectorError;
 
@@ -34,14 +37,15 @@ impl<N: Network> fmt::Debug for ProviderSource<N> {
 impl<N: Network> ProviderSource<N> {
     /// Reuses one provider for every connection.
     ///
-    /// A WebSocket provider with alloy's automatic reconnect silently loses subscription events
-    /// during the outage; prefer [`ws`](Self::ws), which opens a fresh connection without
-    /// reconnect so the collector notices the break and backfills.
+    /// A WebSocket or IPC provider reconnects and resubscribes inside alloy, which loses
+    /// subscription events without the collector noticing. `with_max_retries(0)` does not prevent
+    /// this: alloy always tries once. Use [`ws`](Self::ws) for WebSocket subscriptions.
     pub fn shared(provider: impl Provider<N> + 'static) -> Self {
         Self(Kind::Shared(DynProvider::new(provider)))
     }
 
-    /// Opens a new WebSocket connection on every connect, with alloy's own reconnect disabled.
+    /// Opens a new WebSocket connection on every connect. A broken connection is never
+    /// re-established by alloy: the stream ends and the engine reconnects.
     pub fn ws(url: impl Into<String>) -> Self {
         Self(Kind::Ws(url.into()))
     }
@@ -50,12 +54,34 @@ impl<N: Network> ProviderSource<N> {
         match &self.0 {
             Kind::Shared(p) => Ok(p.clone()),
             Kind::Ws(url) => {
-                let provider = ProviderBuilder::<Identity, Identity, N>::default()
-                    .connect_ws(WsConnect::new(url.clone()).with_max_retries(0))
+                // No retries: the first refused reconnect shuts the connection down
+                let ws = WsConnect::new(url.clone()).with_max_retries(0);
+                let client = ClientBuilder::default()
+                    .pubsub(NoReconnect(ws))
                     .await
                     .map_err(transport)?;
+                let provider =
+                    ProviderBuilder::<Identity, Identity, N>::default().connect_client(client);
                 Ok(DynProvider::new(provider))
             }
         }
+    }
+}
+
+/// A [`WsConnect`] that cannot reconnect, because alloy resubscribes without telling the stream.
+struct NoReconnect(WsConnect);
+
+impl PubSubConnect for NoReconnect {
+    fn is_local(&self) -> bool {
+        self.0.is_local()
+    }
+
+    async fn connect(&self) -> TransportResult<ConnectionHandle> {
+        self.0.connect().await
+    }
+
+    // alloy calls this at least once, whatever `max_retries` says
+    async fn try_reconnect(&self) -> TransportResult<ConnectionHandle> {
+        Err(TransportErrorKind::backend_gone())
     }
 }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt, TryStream, TryStreamExt, stream};
@@ -341,6 +341,8 @@ pub struct LogCollector<N: Network = Ethereum, B = RpcBackfill> {
     filter: Filter,
     backfill: Arc<B>,
     start_block: Option<u64>,
+    /// First block the first subscription could deliver, where a reconnect without cursor starts.
+    origin: OnceLock<u64>,
     chain: ChainOpts,
     recent: Recent,
     delivered: Arc<Mutex<Delivered>>,
@@ -372,6 +374,7 @@ impl<N: Network> LogCollector<N, RpcBackfill> {
             filter,
             backfill: Arc::new(RpcBackfill::default()),
             start_block: None,
+            origin: OnceLock::new(),
             chain: ChainOpts::default(),
             recent: Recent::default(),
             delivered: Arc::default(),
@@ -388,6 +391,7 @@ impl<N: Network, B: LogBackfill<N>> LogCollector<N, B> {
             filter: self.filter,
             backfill: Arc::new(backfill),
             start_block: self.start_block,
+            origin: self.origin,
             chain: self.chain,
             recent: self.recent,
             delivered: self.delivered,
@@ -734,13 +738,19 @@ where
             tip,
         )
         .await?;
+        // Read before subscribing: the subscription only delivers logs above this block
+        let before = provider.get_block_number().await.map_err(transport)?;
         let subscription = provider
             .subscribe_logs(&self.filter)
             .await
             .map_err(transport)?;
         let live = stream::unfold(subscription, next_live);
         let head = provider.get_block_number().await.map_err(transport)?;
-        let from = resume.map(|c| c.block).or(self.start_block);
+        let from = resume
+            .map(|c| c.block)
+            .or(self.start_block)
+            .or_else(|| self.origin.get().copied());
+        let origin = *self.origin.get_or_init(|| before + 1);
         let mut state = LogState {
             provider,
             live: Box::pin(live),
@@ -750,7 +760,7 @@ where
             depth: self.chain.max_reorg_depth,
             delivered: Arc::clone(&self.delivered),
             gap: None,
-            floor: from.unwrap_or(head),
+            floor: from.unwrap_or(origin),
             repair_from: None,
             queued: VecDeque::new(),
             last: resume,

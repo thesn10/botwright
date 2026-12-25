@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ProviderSource::ws` no longer lets alloy reconnect once on its own. alloy tried one reconnect
+  even with `max_retries` 0 and, when it succeeded, resubscribed silently: the stream never ended
+  and the logs of the outage were never fetched. Now every break ends the stream, and the engine
+  reconnects from the cursor.
+- A `LogCollector` without a start block no longer loses the logs of an outage that happens before
+  its first log: a reconnect without cursor backfills from the head of the first connect.
+
 ## [0.1.5] - 2026-11-29
 
 ### Added
