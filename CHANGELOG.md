@@ -13,6 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `BundleExecutor` shows only scheme, host and port of a builder URL in errors, logs and `Debug`,
   so keys in the path, query or credentials stay out of them. A URL without a host shows as
   `<invalid url>`.
+- The same holds for URLs elsewhere in `eth`: `Debug` of `ProviderSource` and
+  `HyperSyncBackfill`, RPC errors in logs, returned errors and `TxFeedback::Failed` (alloy 1.x
+  errors named the full URL), and HyperSync errors, which are now plain text. `InvalidUrl` says
+  why the URL is invalid instead of repeating it.
 
 ## [0.1.7] - 2026-12-25
 

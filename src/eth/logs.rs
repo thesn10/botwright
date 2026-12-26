@@ -20,6 +20,7 @@ use super::alloy::pubsub::Subscription;
 use super::alloy::rpc::types::{Filter, Log};
 use super::alloy::transports::{RpcError, TransportErrorKind};
 use super::follower::{ChainItem, ChainOpts, Follower, Recent};
+use super::redact::redact;
 use super::{ChainEvent, ProviderSource, transport};
 use crate::{Collector, CollectorError, Item};
 
@@ -233,6 +234,7 @@ impl<N: Network> RpcPages<N> {
                 })
                 .map_err(|err| {
                     let failure = failure(&err);
+                    let err = redact(err);
                     tracing::debug!(error = %err, range, ?failure, "eth_getLogs failed");
                     (failure, transport(err))
                 });

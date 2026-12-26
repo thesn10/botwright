@@ -15,6 +15,7 @@ use super::alloy::network::Network;
 use super::alloy::primitives::{Address, B256, Bytes, LogData, U64};
 use super::alloy::providers::DynProvider;
 use super::alloy::rpc::types::{Filter, Log};
+use super::redact::{origin, redact_text};
 use super::{LogBackfill, RpcBackfill};
 use crate::CollectorError;
 
@@ -34,7 +35,7 @@ pub struct HyperSyncBackfill {
 impl fmt::Debug for HyperSyncBackfill {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HyperSyncBackfill")
-            .field("url", &self.client.url().as_str())
+            .field("url", &origin(self.client.url().as_str()))
             .finish()
     }
 }
@@ -132,12 +133,7 @@ impl HyperSyncBackfill {
         to: u64,
     ) -> Result<impl Stream<Item = Result<Vec<Log>, CollectorError>> + Send + 'static, CollectorError>
     {
-        let indexed_end = self
-            .client
-            .get_height()
-            .await
-            .map_err(CollectorError::transport)?
-            .min(to + 1);
+        let indexed_end = self.client.get_height().await.map_err(failed)?.min(to + 1);
 
         let indexed: Pin<Box<dyn Stream<Item = Result<Vec<Log>, CollectorError>> + Send>> =
             if from < indexed_end {
@@ -174,11 +170,11 @@ impl HyperSyncBackfill {
                     .client
                     .stream_arrow_with_observer(query, self.config.clone(), Arc::clone(observer))
                     .await
-                    .map_err(CollectorError::transport)?;
+                    .map_err(failed)?;
                 Ok(Box::pin(stream::unfold(rx, |mut rx| async move {
                     let res = rx.recv().await?;
                     let page = res
-                        .map_err(CollectorError::transport)
+                        .map_err(failed)
                         .and_then(|arrow| {
                             QueryResponse::try_from(&arrow)
                                 .map_err(|err| CollectorError::protocol(err.to_string()))
@@ -192,15 +188,20 @@ impl HyperSyncBackfill {
                     .client
                     .stream(query, self.config.clone())
                     .await
-                    .map_err(CollectorError::transport)?;
+                    .map_err(failed)?;
                 Ok(Box::pin(stream::unfold(rx, |mut rx| async move {
                     let res = rx.recv().await?;
-                    let page = res.map_err(CollectorError::transport).and_then(page);
+                    let page = res.map_err(failed).and_then(page);
                     Some((page, rx))
                 })))
             }
         }
     }
+}
+
+// The client formats request URLs into its error messages
+fn failed(err: impl fmt::Display) -> CollectorError {
+    CollectorError::transport(redact_text(&format!("{err:#}")))
 }
 
 fn with_required_fields(fields: impl IntoIterator<Item = LogField>) -> Vec<LogField> {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::alloy::primitives::{B256, Bytes, TxHash, hex, keccak256};
 use super::alloy::signers::Signer;
 use super::alloy::signers::local::PrivateKeySigner;
+use super::redact::origin;
 use crate::{BoxError, Executor};
 
 /// A Flashbots-style bundle for `eth_sendBundle`.
@@ -103,18 +104,6 @@ impl fmt::Debug for BundleExecutor {
             )
             .finish()
     }
-}
-
-// Builder keys can sit in the userinfo, path, query or fragment
-fn origin(url: &str) -> String {
-    reqwest::Url::parse(url)
-        .ok()
-        .map(|url| url.origin())
-        .filter(|origin| origin.is_tuple())
-        .map_or_else(
-            || "<invalid url>".into(),
-            |origin| origin.ascii_serialization(),
-        )
 }
 
 #[derive(Deserialize)]

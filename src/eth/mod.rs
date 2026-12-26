@@ -6,6 +6,7 @@
 mod blocks;
 mod follower;
 mod logs;
+mod redact;
 mod source;
 mod tx;
 
@@ -64,6 +65,6 @@ pub use tx::{
 
 use crate::CollectorError;
 
-pub(crate) fn transport(err: impl std::error::Error + Send + Sync + 'static) -> CollectorError {
-    CollectorError::transport(err)
+pub(crate) fn transport(err: alloy::transports::TransportError) -> CollectorError {
+    CollectorError::transport(redact::redact(err))
 }

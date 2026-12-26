@@ -5,6 +5,7 @@ use super::alloy::providers::{DynProvider, Identity, Provider, ProviderBuilder, 
 use super::alloy::pubsub::{ConnectionHandle, PubSubConnect};
 use super::alloy::rpc::client::ClientBuilder;
 use super::alloy::transports::{TransportErrorKind, TransportResult};
+use super::redact::origin;
 use super::transport;
 use crate::CollectorError;
 
@@ -29,7 +30,10 @@ impl<N: Network> fmt::Debug for ProviderSource<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             Kind::Shared(_) => f.write_str("ProviderSource::Shared"),
-            Kind::Ws(url) => f.debug_tuple("ProviderSource::Ws").field(url).finish(),
+            Kind::Ws(url) => f
+                .debug_tuple("ProviderSource::Ws")
+                .field(&origin(url))
+                .finish(),
         }
     }
 }

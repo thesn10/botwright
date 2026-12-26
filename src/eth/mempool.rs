@@ -8,6 +8,7 @@ use lru::LruCache;
 use super::alloy::network::{Ethereum, Network};
 use super::alloy::primitives::TxHash;
 use super::alloy::providers::Provider;
+use super::redact::redact;
 use super::{ProviderSource, transport};
 use crate::{Collector, CollectorError, Item};
 
@@ -128,6 +129,7 @@ where
                         None
                     }
                     Err(err) => {
+                        let err = redact(err);
                         tracing::debug!(%hash, error = %err, "loading pending transaction failed");
                         None
                     }

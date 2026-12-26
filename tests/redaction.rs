@@ -1,5 +1,5 @@
 //! Tokens and keys in URLs must not reach error texts or `Debug` output.
-#![cfg(any(feature = "bundles", feature = "telegram"))]
+#![cfg(any(feature = "evm-alloy1", feature = "evm-alloy2", feature = "telegram"))]
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -164,5 +164,284 @@ mod telegram {
     fn debug_hides_the_token() {
         let text = format!("{:?}", notifier(SocketAddr::from(([127, 0, 0, 1], 1))));
         assert!(!text.contains(SECRET), "{text}");
+    }
+}
+
+#[cfg(any(feature = "evm-alloy1", feature = "evm-alloy2"))]
+mod evm {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use botwright::eth::alloy::signers::local::PrivateKeySigner;
+    use botwright::eth::{
+        Address, BlockCollector, Bytes, ChainEvent, DynProvider, Ethereum, Filter, Header,
+        LogBackfill, Provider, ProviderBuilder, ProviderSource, RawTransactionAction,
+        RawTransactionExecutor, RpcBackfill, TransactionAction, TransactionExecutor,
+        TransactionRequest, TxFeedback,
+    };
+    use botwright::{ChannelCollector, Collector, Executor, Item};
+    use futures::TryStreamExt;
+
+    use super::*;
+
+    struct Raw;
+
+    impl RawTransactionAction for Raw {
+        fn raw_transaction(&self) -> Option<Bytes> {
+            Some(Bytes::from_static(&[2]))
+        }
+    }
+
+    struct Unfilled;
+
+    impl TransactionAction for Unfilled {
+        fn transaction(&self) -> Option<TransactionRequest> {
+            Some(TransactionRequest::default())
+        }
+    }
+
+    /// Needs no RPC call to be filled.
+    struct Filled;
+
+    impl TransactionAction for Filled {
+        fn transaction(&self) -> Option<TransactionRequest> {
+            Some(TransactionRequest {
+                chain_id: Some(1),
+                nonce: Some(0),
+                gas: Some(21_000),
+                max_fee_per_gas: Some(1),
+                max_priority_fee_per_gas: Some(1),
+                to: Some(Address::ZERO.into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Collects what botwright itself logs on this thread.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Write::write(&mut *self.0.lock().expect("lock"), bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let logs = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter("botwright=debug")
+                .with_ansi(false)
+                .with_writer(move || logs.clone())
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("lock")).into_owned()
+        }
+    }
+
+    fn url(scheme: &str, addr: SocketAddr) -> String {
+        format!("{scheme}://user:{SECRET}@{addr}/{SECRET}?key={SECRET}#{SECRET}")
+    }
+
+    fn provider(addr: SocketAddr) -> DynProvider {
+        let url = url("http", addr).parse().expect("url");
+        ProviderBuilder::new().connect_http(url).erased()
+    }
+
+    fn assert_redacted(text: &str, addr: SocketAddr) {
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains(&addr.to_string()), "{text}");
+    }
+
+    /// alloy 2 drops the whole URL from its HTTP errors itself, host included.
+    fn assert_rpc_redacted(text: &str, addr: SocketAddr) {
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(
+            cfg!(feature = "evm-alloy2") || text.contains(&addr.to_string()),
+            "{text}"
+        );
+        assert!(text.contains("error sending request"), "{text}");
+    }
+
+    async fn failed_feedback(collector: &ChannelCollector<TxFeedback>) -> String {
+        let stream = Collector::<TxFeedback>::connect(collector, None)
+            .await
+            .expect("connect");
+        match Box::pin(stream.into_stream()).try_next().await {
+            Ok(Some(Item::Event {
+                event: TxFeedback::Failed { error, .. },
+                ..
+            })) => error,
+            _ => panic!("no failure reported"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_failure_hides_the_url() {
+        let addr = closed_port().await;
+        let (collector, sender) = ChannelCollector::<TxFeedback>::new("feedback", 4);
+        let executor = RawTransactionExecutor::new("raw", [url("http", addr).as_str()])
+            .expect("url")
+            .feedback(sender);
+
+        let err = executor.execute(Arc::new(Raw)).await.expect_err("refused");
+
+        assert_rpc_redacted(&rendered(&*err), addr);
+        assert_rpc_redacted(&failed_feedback(&collector).await, addr);
+    }
+
+    #[tokio::test]
+    async fn fill_failure_hides_the_url() {
+        let addr = closed_port().await;
+        let (collector, sender) = ChannelCollector::<TxFeedback>::new("feedback", 4);
+        let url = url("http", addr);
+        let executor = TransactionExecutor::new("tx", PrivateKeySigner::random(), &url)
+            .expect("url")
+            .feedback(sender);
+
+        let err = executor
+            .execute(Arc::new(Unfilled))
+            .await
+            .expect_err("refused");
+
+        assert_rpc_redacted(&rendered(&*err), addr);
+        assert_rpc_redacted(&failed_feedback(&collector).await, addr);
+    }
+
+    #[tokio::test]
+    async fn receipt_failure_log_hides_the_url() {
+        let logs = Logs::default();
+        let _guard = logs.capture();
+        let hash = "0".repeat(64);
+        let body = format!(r#"{{"jsonrpc":"2.0","id":0,"result":"0x{hash}"}}"#);
+        let addr = server("200 OK", &body).await;
+        let url = url("http", addr);
+        let executor = TransactionExecutor::new("tx", PrivateKeySigner::random(), &url)
+            .expect("url")
+            .receipt_timeout(Duration::from_secs(1), Duration::from_millis(10));
+
+        executor.execute(Arc::new(Filled)).await.expect("sent");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(
+            logs.text().contains("receipt query failed"),
+            "{}",
+            logs.text()
+        );
+        assert_rpc_redacted(&logs.text(), addr);
+    }
+
+    #[test]
+    fn invalid_url_is_not_echoed() {
+        let url = format!("http://user:{SECRET}@host:99999/{SECRET}");
+        let err = RawTransactionExecutor::new("raw", [url.as_str()]).expect_err("invalid");
+
+        let text = rendered(&err);
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains("invalid port number"), "{text}");
+    }
+
+    #[test]
+    fn provider_source_debug_shows_only_the_host() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let source = ProviderSource::<Ethereum>::ws(url("ws", addr));
+
+        assert_redacted(&format!("{source:?}"), addr);
+    }
+
+    #[tokio::test]
+    async fn websocket_connect_error_hides_the_url() {
+        let addr = closed_port().await;
+        let collector = BlockCollector::ws("blocks", url("ws", addr));
+
+        let connected = Collector::<ChainEvent<Header>>::connect(&collector, None).await;
+
+        let text = rendered(&connected.err().expect("refused"));
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    #[tokio::test]
+    async fn collector_error_hides_the_url() {
+        let logs = Logs::default();
+        let _guard = logs.capture();
+        let addr = closed_port().await;
+        let collector = BlockCollector::new("blocks", provider(addr));
+
+        let connected = Collector::<ChainEvent<Header>>::connect(&collector, None).await;
+        let err = match connected {
+            Ok(stream) => Box::pin(stream.into_stream()).try_next().await.err(),
+            Err(err) => Some(err),
+        };
+
+        assert_redacted(&rendered(&err.expect("refused")), addr);
+        assert!(!logs.text().contains(SECRET), "{}", logs.text());
+    }
+
+    #[tokio::test]
+    async fn backfill_log_and_error_hide_the_url() {
+        let logs = Logs::default();
+        let _guard = logs.capture();
+        let addr = closed_port().await;
+
+        let err = RpcBackfill::default()
+            .backfill(&provider(addr), &Filter::new(), 1, 1)
+            .await
+            .expect_err("refused");
+
+        assert_rpc_redacted(&rendered(&err), addr);
+        assert_rpc_redacted(&logs.text(), addr);
+    }
+
+    #[cfg(feature = "hypersync")]
+    mod hypersync {
+        use botwright::eth::HyperSyncBackfill;
+
+        use super::*;
+
+        fn backfill(addr: SocketAddr) -> HyperSyncBackfill {
+            let client = hypersync_client::Client::builder()
+                .url(url("http", addr))
+                .api_token("00000000-0000-0000-0000-000000000000")
+                .max_num_retries(0)
+                .retry_base_ms(1)
+                .retry_ceiling_ms(1)
+                .build()
+                .expect("client");
+            HyperSyncBackfill::new(client)
+        }
+
+        #[test]
+        fn debug_shows_only_the_host() {
+            let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+
+            assert_redacted(&format!("{:?}", backfill(addr)), addr);
+        }
+
+        #[tokio::test]
+        async fn error_hides_the_url() {
+            let addr = closed_port().await;
+
+            let err = LogBackfill::<Ethereum>::backfill(
+                &backfill(addr),
+                &provider(addr),
+                &Filter::new(),
+                1,
+                1,
+            )
+            .await
+            .expect_err("refused");
+
+            assert_redacted(&rendered(&err), addr);
+            assert!(rendered(&err).contains("error sending request"));
+        }
     }
 }

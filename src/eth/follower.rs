@@ -11,6 +11,7 @@ use super::alloy::network::{BlockResponse, Network};
 use super::alloy::primitives::B256;
 use super::alloy::providers::{DynProvider, Provider};
 use super::alloy::rpc::types::BlockNumberOrTag;
+use super::redact::redact;
 use super::{BlockCursor, ChainEvent, ProviderSource, transport};
 use crate::{CollectorError, Item, obs};
 
@@ -81,6 +82,7 @@ impl<N: Network> Follower<N> {
             Heads::Auto => match provider.subscribe_blocks().await {
                 Ok(sub) => (Some(Box::pin(sub.into_stream()) as HeadStream<_>), None),
                 Err(err) => {
+                    let err = redact(err);
                     tracing::info!(error = %err, "no newHeads subscription, polling");
                     (None, Some(poll_interval(opts.poll_interval)))
                 }

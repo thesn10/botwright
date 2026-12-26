@@ -15,6 +15,7 @@ use super::alloy::providers::{
 };
 use super::alloy::rpc::types::{TransactionReceipt, TransactionRequest};
 use super::alloy::signers::local::PrivateKeySigner;
+use super::redact::redact;
 use crate::{BoxError, EventSender, Executor};
 
 /// Result of a transaction, fed back to strategies through a
@@ -122,11 +123,12 @@ impl fmt::Debug for TransactionExecutor {
 
 /// Invalid endpoint URL.
 #[derive(Debug, thiserror::Error)]
-#[error("invalid endpoint url `{0}`")]
+#[error("invalid endpoint url: {0}")]
 pub struct InvalidUrl(String);
 
 fn parse_url(url: &str) -> Result<reqwest_url::Url, InvalidUrl> {
-    url.parse().map_err(|_| InvalidUrl(url.to_owned()))
+    // Only the reason: an unparseable URL has no part that is safe to show
+    url.parse().map_err(|err| InvalidUrl(format!("{err}")))
 }
 
 mod reqwest_url {
@@ -187,7 +189,7 @@ async fn broadcast(endpoints: &[DynProvider<Ethereum>], raw: &[u8]) -> (usize, O
     let error = results
         .into_iter()
         .find_map(|r| r.err())
-        .map(|e| e.to_string());
+        .map(|e| redact(e).to_string());
     (accepted, error)
 }
 
@@ -205,7 +207,10 @@ fn watch_receipt(
                 match provider.get_transaction_receipt(tx_hash).await {
                     Ok(Some(receipt)) => return receipt,
                     Ok(None) => {}
-                    Err(err) => tracing::debug!(error = %err, %tx_hash, "receipt query failed"),
+                    Err(err) => {
+                        let err = redact(err);
+                        tracing::debug!(error = %err, %tx_hash, "receipt query failed");
+                    }
                 }
                 tokio::time::sleep(poll).await;
             }
@@ -243,6 +248,7 @@ where
                 return Err("transaction was filled but not signed".into());
             }
             Err(err) => {
+                let err = redact(err);
                 let error = err.to_string();
                 report(
                     &self.feedback,
