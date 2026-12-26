@@ -84,7 +84,7 @@ pub mod http;
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub mod test_util;
 
-pub use backoff::Backoff;
+pub use backoff::{Backoff, BackoffState};
 pub use builtin::{
     ChannelClosed, ChannelCollector, EventSender, IntervalCollector, MapCollector, NoopExecutor,
     PrintExecutor, Tick, TrySendError,

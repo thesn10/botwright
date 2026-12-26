@@ -9,11 +9,14 @@ use std::time::Duration;
 use botwright::eth::alloy::primitives::{Address, B256, LogData};
 use botwright::eth::alloy::rpc::types::{Header, Log};
 use botwright::eth::{BlockCollector, ChainEvent, Filter, LogCollector, LogCursor, LogEvent};
-use botwright::{Collector, CollectorError, Item};
+use botwright::{
+    BoxError, Collector, CollectorError, CollectorOpts, Delivery, Engine, Envelope, ExecutorOpts,
+    Item, NoopExecutor, Strategy, StrategyCtx,
+};
 use futures::{Stream, StreamExt, TryStream, TryStreamExt, future, stream};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -61,6 +64,84 @@ async fn block_stream_ends_when_the_connection_breaks() {
         .unwrap();
     cut.send(()).unwrap();
     assert!(ends(live).await);
+}
+
+/// Takes about 6 s: the silence check and the hanging request each run on the real clock.
+#[tokio::test]
+async fn engine_reconnects_a_silent_block_stream_without_losing_a_block() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (first, _) = listener.accept().await.unwrap();
+        tokio::spawn(serve_heads(first, BEFORE, true));
+        let (second, _) = listener.accept().await.unwrap();
+        serve_heads(second, AFTER, false).await;
+    });
+
+    let (seen, mut blocks) = mpsc::unbounded_channel();
+    let collector = BlockCollector::ws("blocks", url).block_time(Duration::from_millis(100));
+    let engine = Engine::<ChainEvent<Header>, ()>::builder()
+        .collector(collector, CollectorOpts::default())
+        .strategy(Numbers(seen), |sub| sub.from("blocks", Delivery::default()))
+        .executor(NoopExecutor::default(), ExecutorOpts::default())
+        .build()
+        .unwrap();
+    tokio::spawn(engine.run());
+
+    let numbers: Vec<u64> = stream::poll_fn(|cx| blocks.poll_recv(cx))
+        .take(3)
+        .take_until(tokio::time::sleep(Duration::from_secs(20)))
+        .collect()
+        .await;
+    assert_eq!(numbers, [BEFORE, LOST, AFTER]);
+}
+
+struct Numbers(mpsc::UnboundedSender<u64>);
+
+impl Strategy<ChainEvent<Header>, ()> for Numbers {
+    fn name(&self) -> &str {
+        "numbers"
+    }
+
+    async fn on_event(
+        &mut self,
+        envelope: &Envelope<ChainEvent<Header>>,
+        _: &mut StrategyCtx<()>,
+    ) -> Result<(), BoxError> {
+        if let ChainEvent::Block(header) = &*envelope.event {
+            let _ = self.0.send(header.inner.number);
+        }
+        Ok(())
+    }
+}
+
+/// A node at `head` that never answers for the latest block; `push` sends one head.
+async fn serve_heads(socket: TcpStream, head: u64, push: bool) {
+    let (sink, requests) = accept_async(socket).await.unwrap().split();
+
+    let answers = requests
+        .try_filter_map(|message| async move { Ok(message.into_text().ok()) })
+        .try_filter(|text| future::ready(!text.is_empty()))
+        .map_ok(move |text| {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let params = &request["params"];
+            let result = match request["method"].as_str().unwrap() {
+                "eth_subscribe" => Some(json!("0x1")),
+                "eth_blockNumber" => Some(json!(format!("{head:#x}"))),
+                "eth_getBlockByNumber" if params[0] == "latest" => None,
+                "eth_getBlockByNumber" => Some(block_json(number(&params[0]))),
+                method => panic!("unexpected request {method}"),
+            };
+            let pushed =
+                (push && params[0] == "newHeads").then(|| notification("0x1", json!(header(head))));
+            let response = result
+                .map(|result| json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
+            let messages = response.into_iter().chain(pushed);
+            stream::iter(messages.map(|message| Ok(Message::text(message.to_string()))))
+        })
+        .try_flatten();
+
+    let _ = answers.forward(sink).await;
 }
 
 #[cfg(feature = "mempool")]

@@ -109,6 +109,17 @@ impl<N: Network> BlockCollector<N> {
         self
     }
 
+    /// Expected time between blocks, which enables the silence check; off by default.
+    ///
+    /// When no head arrives for `block_time + 3 s`, the node is asked for its latest block. The
+    /// stream ends with an error if the node does not answer within 3 s, or if it is ahead and the
+    /// subscription delivers no head within another 3 s. The engine then reconnects. A value that
+    /// is too small only costs extra requests.
+    pub fn block_time(mut self, block_time: Duration) -> Self {
+        self.opts.block_time = Some(block_time);
+        self
+    }
+
     /// Never subscribes; always polls the latest header.
     pub fn polling(mut self) -> Self {
         self.opts.heads = Heads::Poll;

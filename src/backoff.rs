@@ -60,7 +60,8 @@ impl Backoff {
         self.reset_after
     }
 
-    pub(crate) fn start(&self) -> BackoffState {
+    /// The delays of this policy, for reconnect loops outside the engine.
+    pub fn start(&self) -> BackoffState {
         BackoffState {
             policy: self.clone(),
             attempt: 0,
@@ -77,7 +78,9 @@ impl Default for Backoff {
     }
 }
 
-pub(crate) struct BackoffState {
+/// Running delays of a [`Backoff`]; `reset_after` is left to the caller.
+#[derive(Debug)]
+pub struct BackoffState {
     policy: Backoff,
     attempt: u32,
     current: Duration,
@@ -86,7 +89,7 @@ pub(crate) struct BackoffState {
 
 impl BackoffState {
     /// The next delay, or `None` once the retry limit is reached.
-    pub(crate) fn next_delay(&mut self) -> Option<Duration> {
+    pub fn next_delay(&mut self) -> Option<Duration> {
         if self
             .policy
             .max_retries
@@ -101,12 +104,14 @@ impl BackoffState {
         Some(base.mul_f64(1.0 - cut))
     }
 
-    pub(crate) fn reset(&mut self) {
+    /// Starts again at the initial delay with all retries.
+    pub fn reset(&mut self) {
         self.attempt = 0;
         self.current = self.policy.initial;
     }
 
-    pub(crate) fn attempts(&self) -> u32 {
+    /// Delays handed out since the start or the last reset.
+    pub fn attempts(&self) -> u32 {
         self.attempt
     }
 

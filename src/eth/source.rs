@@ -58,10 +58,8 @@ impl<N: Network> ProviderSource<N> {
         match &self.0 {
             Kind::Shared(p) => Ok(p.clone()),
             Kind::Ws(url) => {
-                // No retries: the first refused reconnect shuts the connection down
-                let ws = WsConnect::new(url.clone()).with_max_retries(0);
                 let client = ClientBuilder::default()
-                    .pubsub(NoReconnect(ws))
+                    .pubsub(NoReconnect::new(WsConnect::new(url.clone())))
                     .await
                     .map_err(transport)?;
                 let provider =
@@ -73,7 +71,19 @@ impl<N: Network> ProviderSource<N> {
 }
 
 /// A [`WsConnect`] that cannot reconnect, because alloy resubscribes without telling the stream.
-struct NoReconnect(WsConnect);
+///
+/// A broken connection ends every subscription and fails every request. Pass it to
+/// `ClientBuilder::pubsub`; [`ProviderSource::ws`] already uses it.
+#[derive(Debug, Clone)]
+pub struct NoReconnect(WsConnect);
+
+impl NoReconnect {
+    /// Wraps `ws` and sets its retries to zero.
+    pub fn new(ws: WsConnect) -> Self {
+        // The first refused reconnect has to shut the connection down
+        Self(ws.with_max_retries(0))
+    }
+}
 
 impl PubSubConnect for NoReconnect {
     fn is_local(&self) -> bool {

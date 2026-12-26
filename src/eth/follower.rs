@@ -15,6 +15,8 @@ use super::redact::redact;
 use super::{BlockCursor, ChainEvent, ProviderSource, transport};
 use crate::{CollectorError, Item, obs};
 
+mod silence;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Heads {
     Auto,
@@ -27,6 +29,7 @@ pub(super) struct ChainOpts {
     pub(super) max_backfill: u64,
     pub(super) poll_interval: Duration,
     pub(super) heads: Heads,
+    pub(super) block_time: Option<Duration>,
 }
 
 impl Default for ChainOpts {
@@ -36,6 +39,7 @@ impl Default for ChainOpts {
             max_backfill: 1_000,
             poll_interval: Duration::from_secs(1),
             heads: Heads::Auto,
+            block_time: None,
         }
     }
 }
@@ -53,6 +57,8 @@ pub(super) struct Follower<N: Network> {
     opts: ChainOpts,
     pending: VecDeque<ChainItem<N::HeaderResponse>>,
     backfill: Option<(u64, u64, u64)>,
+    /// Head of the last probe, the reference while no block is tracked.
+    probed: Option<u64>,
 }
 
 fn cursor_of<H: HeaderResponse>(header: &H) -> BlockCursor {
@@ -124,6 +130,7 @@ impl<N: Network> Follower<N> {
             opts,
             pending,
             backfill,
+            probed: None,
         })
     }
 
@@ -154,13 +161,13 @@ impl<N: Network> Follower<N> {
                 continue;
             }
             let header = match (&mut self.heads, &mut self.poll) {
-                (Some(heads), _) => match heads.next().await {
+                (Some(_), _) => match self.next_head().await? {
                     Some(header) => header,
                     None => return Ok(None),
                 },
                 (None, Some(poll)) => {
                     poll.tick().await;
-                    latest_header(&self.provider).await?
+                    self.probe().await?
                 }
                 (None, None) => return Ok(None),
             };

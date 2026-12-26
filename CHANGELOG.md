@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `BlockCollector::block_time` enables a silence check for a node that stays connected but sends no
+  new heads. After `block_time + 3 s` without one the latest block is requested; the stream ends,
+  and the engine reconnects and backfills, if the request takes over 3 s or the node is ahead and no
+  head arrives within another 3 s. Off by default.
+- `Backoff::start`, `BackoffState` and `eth::NoReconnect` are public, for reconnect loops outside
+  the engine.
+
 ## [0.1.8] - 2026-12-26
 
 ### Security
