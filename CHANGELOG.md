@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- `TelegramNotifier` errors no longer contain the request URL, which includes the bot token.
+- `BundleExecutor` shows only scheme, host and port of a builder URL in errors, logs and `Debug`,
+  so keys in the path, query or credentials stay out of them. A URL without a host shows as
+  `<invalid url>`.
+
 ## [0.1.7] - 2026-12-25
 
 ### Fixed

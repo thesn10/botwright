@@ -97,9 +97,24 @@ impl fmt::Debug for BundleExecutor {
         f.debug_struct("BundleExecutor")
             .field("name", &self.name)
             .field("auth", &self.auth.address())
-            .field("builders", &self.builders)
+            .field(
+                "builders",
+                &self.builders.iter().map(|url| origin(url)).collect_vec(),
+            )
             .finish()
     }
+}
+
+// Builder keys can sit in the userinfo, path, query or fragment
+fn origin(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .map(|url| url.origin())
+        .filter(|origin| origin.is_tuple())
+        .map_or_else(
+            || "<invalid url>".into(),
+            |origin| origin.ascii_serialization(),
+        )
 }
 
 #[derive(Deserialize)]
@@ -141,6 +156,9 @@ impl BundleExecutor {
         body: &str,
         signature: &str,
     ) -> Result<serde_json::Value, BoxError> {
+        let origin = origin(url);
+        let failed = |err: reqwest::Error| format!("{origin}: {}", err.without_url());
+
         let response = self
             .client
             .post(url)
@@ -148,13 +166,14 @@ impl BundleExecutor {
             .header("X-Flashbots-Signature", signature)
             .body(body.to_owned())
             .send()
-            .await?;
+            .await
+            .map_err(failed)?;
         let status = response.status();
-        let rpc: RpcResponse = response.json().await?;
+        let rpc: RpcResponse = response.json().await.map_err(failed)?;
         match (rpc.result, rpc.error) {
             (Some(result), None) if status.is_success() => Ok(result),
-            (_, Some(error)) => Err(format!("{url}: {error}").into()),
-            _ => Err(format!("{url}: HTTP {status}").into()),
+            (_, Some(error)) => Err(format!("{origin}: {error}").into()),
+            _ => Err(format!("{origin}: HTTP {status}").into()),
         }
     }
 }

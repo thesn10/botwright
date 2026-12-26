@@ -108,9 +108,10 @@ impl TelegramNotifier {
         }
         let response = self.client.post(&self.url).json(body).send().await;
         *last_sent = Some(Instant::now());
-        let response = response?;
+        // The URL contains the bot token
+        let response = response.map_err(reqwest::Error::without_url)?;
         let status = response.status();
-        let api: ApiResponse = response.json().await?;
+        let api: ApiResponse = response.json().await.map_err(reqwest::Error::without_url)?;
         if api.ok {
             return Ok(Some(()));
         }
