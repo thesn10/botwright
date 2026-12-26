@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-26
+
 ### Added
 
 - `BlockCollector::block_time` enables a silence check for a node that stays connected but sends no
