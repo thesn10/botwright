@@ -15,7 +15,7 @@ exclude = ["/.github", "/ci", "/CLAUDE.md", "/deny.toml"]
 default = ["evm-alloy1", "signal"]
 evm-alloy1 = ["dep:alloy1"]
 evm-alloy2 = ["dep:alloy2"]
-mempool = ["dep:lru"]
+mempool = ["dep:lru", "dep:serde_json"]
 hypersync = ["dep:hypersync-client"]
 bundles = ["dep:reqwest", "dep:serde", "dep:serde_json"]
 telegram = ["dep:reqwest", "dep:serde", "dep:serde_json"]
@@ -77,6 +77,10 @@ required-features = ["evm-alloy1"]
 [[example]]
 name = "feedback_loop"
 required-features = ["evm-alloy1"]
+
+[[example]]
+name = "mempool_compare"
+required-features = ["evm-alloy1", "mempool"]
 
 [lints.rust]
 unsafe_code = "forbid"

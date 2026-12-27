@@ -1,29 +1,37 @@
+//! Mempool collector: pending transactions from a node subscription, delivered to the engine.
+
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use futures::{StreamExt, TryStream, future};
+use futures::{StreamExt, TryStream, stream};
 use lru::LruCache;
+use tokio::sync::watch;
 
+use super::ProviderSource;
 use super::alloy::network::{Ethereum, Network};
-use super::alloy::primitives::TxHash;
+use super::alloy::primitives::{Address, TxHash};
 use super::alloy::providers::Provider;
-use super::redact::redact;
-use super::{ProviderSource, transport};
 use crate::{Collector, CollectorError, Item};
+
+mod session;
+
+use session::{Seen, Session};
 
 /// A transaction seen in the mempool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingTransaction<T> {
     /// Transaction hash.
     pub hash: TxHash,
-    /// The transaction as returned by `eth_getTransactionByHash`.
+    /// The transaction as returned by `eth_getTransactionByHash` or the filtered subscription.
     pub transaction: T,
 }
 
 /// Subscribes to `newPendingTransactions` and loads every transaction with
 /// `eth_getTransactionByHash`, up to `max_in_flight` at a time. Transactions that are already gone
-/// (`null`) are skipped; an LRU cache drops hashes seen before.
+/// (`null`) are skipped; an LRU cache drops hashes seen before. On Alchemy,
+/// [`alchemy_to_addresses`](Self::alchemy_to_addresses) filters at the provider instead.
 ///
 /// Implements `Collector<E>` for every `E: From<PendingTransaction<N::TransactionResponse>>`.
 /// Worth it on chains with a public mempool, not on sequencer chains.
@@ -31,7 +39,9 @@ pub struct MempoolCollector<N: Network = Ethereum> {
     name: String,
     source: ProviderSource<N>,
     max_in_flight: usize,
-    seen: Arc<Mutex<LruCache<TxHash, ()>>>,
+    seen: Arc<Mutex<Seen>>,
+    alchemy_to: Option<watch::Receiver<Vec<Address>>>,
+    silence_timeout: Option<Duration>,
 }
 
 impl<N: Network> fmt::Debug for MempoolCollector<N> {
@@ -40,11 +50,14 @@ impl<N: Network> fmt::Debug for MempoolCollector<N> {
             .field("name", &self.name)
             .field("source", &self.source)
             .field("max_in_flight", &self.max_in_flight)
+            .field("silence_timeout", &self.silence_timeout)
             .finish_non_exhaustive()
     }
 }
 
 const DEFAULT_SEEN: NonZeroUsize = NonZeroUsize::new(65_536).expect("non-zero");
+
+const DEFAULT_FILTERED_SILENCE: Duration = Duration::from_secs(300);
 
 impl MempoolCollector<Ethereum> {
     /// Opens a fresh WebSocket connection on every connect; for other networks use
@@ -67,6 +80,8 @@ impl<N: Network> MempoolCollector<N> {
             source,
             max_in_flight: 256,
             seen: Arc::new(Mutex::new(LruCache::new(DEFAULT_SEEN))),
+            alchemy_to: None,
+            silence_timeout: None,
         }
     }
 
@@ -82,6 +97,31 @@ impl<N: Network> MempoolCollector<N> {
             seen: Arc::new(Mutex::new(LruCache::new(n))),
             ..self
         }
+    }
+
+    /// Alchemy only: receive just the transactions sent to these addresses, through
+    /// `alchemy_pendingTransactions` with `toAddress` and full transaction bodies.
+    ///
+    /// - While the list is empty, the plain `newPendingTransactions` subscription is used.
+    /// - More than 1000 addresses are split over several subscriptions.
+    /// - On a change the new subscriptions are opened before the old ones are closed.
+    /// - If the node rejects the subscription, a warning is logged and the plain subscription is
+    ///   used until the next change of the list or the next reconnect.
+    /// - [`silence_timeout`](Self::silence_timeout) defaults to 5 minutes.
+    ///
+    /// Use it with [`ws`](Self::ws): alloy shares equal subscriptions within one provider, so
+    /// closing one here would also close it for other users of a shared provider.
+    pub fn alchemy_to_addresses(mut self, addresses: watch::Receiver<Vec<Address>>) -> Self {
+        self.alchemy_to = Some(addresses);
+        self
+    }
+
+    /// Ends the stream with an error, so that the engine reconnects, when no subscription sends
+    /// anything for `limit`. Off by default, 5 minutes with
+    /// [`alchemy_to_addresses`](Self::alchemy_to_addresses).
+    pub fn silence_timeout(mut self, limit: Duration) -> Self {
+        self.silence_timeout = Some(limit);
+        self
     }
 }
 
@@ -103,38 +143,18 @@ where
         impl TryStream<Ok = Item<E, ()>, Error = CollectorError> + Send + 'static,
         CollectorError,
     > {
-        let provider = self.source.connect().await?;
-        let hashes = provider
-            .subscribe_pending_transactions()
-            .await
-            .map_err(transport)?
-            .into_stream();
-        let seen = Arc::clone(&self.seen);
-        let fresh = hashes
-            .filter(move |hash| future::ready(seen.lock().expect("lock").put(*hash, ()).is_none()));
-        let loaded = fresh
-            .map(move |hash| {
-                let provider = provider.clone();
-                async move { (hash, provider.get_transaction_by_hash(hash).await) }
-            })
-            .buffer_unordered(self.max_in_flight)
-            .filter_map(|(hash, result)| {
-                future::ready(match result {
-                    Ok(Some(transaction)) => Some(Ok(Item::event(E::from(PendingTransaction {
-                        hash,
-                        transaction,
-                    })))),
-                    Ok(None) => {
-                        tracing::debug!(%hash, "pending transaction not found");
-                        None
-                    }
-                    Err(err) => {
-                        let err = redact(err);
-                        tracing::debug!(%hash, error = %err, "loading pending transaction failed");
-                        None
-                    }
-                })
-            });
-        Ok(loaded)
+        let default_silence = self.alchemy_to.as_ref().map(|_| DEFAULT_FILTERED_SILENCE);
+        let session = Session::open(
+            self.source.connect().await?,
+            Arc::clone(&self.seen),
+            self.max_in_flight,
+            self.alchemy_to.clone(),
+            self.silence_timeout.or(default_silence),
+        )
+        .await?;
+
+        Ok(stream::unfold(Some(session), Session::step)
+            .filter_map(|step| async move { step.transpose() })
+            .map(|step| step.map(|transaction| Item::event(E::from(transaction)))))
     }
 }

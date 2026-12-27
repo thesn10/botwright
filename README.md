@@ -122,6 +122,7 @@ let engine = Engine::<Event, Action>::builder()
 | [`block_logger`](examples/block_logger.rs) | `BlockCollector` with reorg events |
 | [`logs_dry_run`](examples/logs_dry_run.rs) | logs → strategy → `PrintExecutor`, with removed logs |
 | [`replay_test`](examples/replay_test.rs) | deterministic replay with `Harness` |
+| [`mempool_compare`](examples/mempool_compare.rs) | Alchemy-filtered against plain mempool subscription (feature `mempool`) |
 | [`feedback_loop`](examples/feedback_loop.rs) | `TransactionExecutor` feeding results back through a `ChannelCollector` |
 
 ```sh
@@ -137,7 +138,7 @@ anvil --block-time 1 & RPC_WS=ws://127.0.0.1:8545 cargo run --example block_logg
 | (core) | engine, traits, `IntervalCollector`, `ChannelCollector`, `MapCollector`, `PrintExecutor`, `NoopExecutor`, `LogNotifier`, `QueuedNotifier`, backoff | always |
 | `evm-alloy1` | `botwright::eth` on alloy 1.x: block, log, full-block and polling collectors, transaction executors | yes |
 | `evm-alloy2` | the same on alloy 2.x; excludes `evm-alloy1` | no |
-| `mempool` | `MempoolCollector` | no |
+| `mempool` | `MempoolCollector`, optionally filtered by Alchemy | no |
 | `hypersync` | `HyperSyncBackfill` for `LogCollector` | no |
 | `bundles` | `BundleExecutor` (`eth_sendBundle`) | no |
 | `telegram` | `TelegramNotifier` | no |
