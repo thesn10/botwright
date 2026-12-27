@@ -7,16 +7,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `MempoolCollector::subscription` selects a `MempoolSubscription`. `Alchemy(AlchemyPending)` uses
+  `alchemy_pendingTransactions`, filtered by `from_addresses` or `to_addresses`, with full bodies or
+  `hashes_only`. The lists can change at runtime without a gap; a node that rejects the subscription
+  is served by the standard one.
+- `MempoolCollector::silence_timeout` ends a stream that stays connected but sends nothing, so the
+  engine reconnects. Off by default, 5 minutes on the Alchemy subscription.
+- Example `mempool_compare`, which measures the filtered against the plain mempool subscription.
+
 ## [0.1.9] - 2026-12-26
 
 ### Added
 
-- `MempoolCollector::alchemy_to_addresses` receives only the transactions sent to a list of
-  addresses, as full bodies, through Alchemy's `alchemy_pendingTransactions`. The list can change at
-  runtime without a gap; a node that rejects the subscription is served by the plain one.
-- `MempoolCollector::silence_timeout` ends a stream that stays connected but sends nothing, so the
-  engine reconnects. Off by default, 5 minutes with `alchemy_to_addresses`.
-- Example `mempool_compare`, which measures the filtered against the plain mempool subscription.
 - `BlockCollector::block_time` enables a silence check for a node that stays connected but sends no
   new heads. After `block_time + 3 s` without one the latest block is requested; the stream ends,
   and the engine reconnects and backfills, if the request takes over 3 s or the node is ahead and no

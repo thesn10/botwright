@@ -6,8 +6,7 @@ use std::time::Duration;
 use futures::stream::{self, BoxStream, SelectAll};
 use futures::{StreamExt, TryStreamExt, future};
 use lru::LruCache;
-use serde_json::{Value, json};
-use tokio::sync::watch;
+use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep_until};
 
 use super::super::alloy::network::{Network, TransactionResponse};
@@ -16,13 +15,13 @@ use super::super::alloy::providers::{DynProvider, Provider};
 use super::super::alloy::transports::TransportResult;
 use super::super::redact::redact;
 use super::super::transport;
-use super::PendingTransaction;
+use super::{AddressList, AlchemyPending, MempoolSubscription, PendingTransaction};
 use crate::CollectorError;
 
 /// Recently seen hashes; `true` once the transaction was delivered.
 pub(super) type Seen = LruCache<TxHash, bool>;
 
-/// Alchemy's limit of `toAddress` entries per subscription.
+/// Alchemy's limit per subscription, counted over `fromAddress` and `toAddress` together.
 const MAX_ADDRESSES: usize = 1000;
 
 /// Notifications buffered while a switch of subscriptions is waiting for the node.
@@ -34,7 +33,14 @@ type Transaction<N> = PendingTransaction<<N as Network>::TransactionResponse>;
 #[derive(Clone, PartialEq)]
 enum Source {
     Hashes,
-    AlchemyTo(Vec<Address>),
+    Alchemy(Filter),
+}
+
+/// The address part of one Alchemy subscription.
+#[derive(Clone, PartialEq, Default)]
+struct Filter {
+    from: Vec<Address>,
+    to: Vec<Address>,
 }
 
 struct Subscribed {
@@ -50,12 +56,24 @@ enum Arrival<T> {
     Closed(u64),
 }
 
+/// One side of the filter, so that both lists can be split together.
+enum Entry {
+    From(Address),
+    To(Address),
+}
+
+type Arrivals<N> = BoxStream<'static, Arrival<Transaction<N>>>;
+
+struct Opened<N: Network> {
+    id: B256,
+    arrivals: Arrivals<N>,
+}
+
 pub(super) struct Session<N: Network> {
     provider: DynProvider<N>,
     seen: Arc<Mutex<Seen>>,
     max_in_flight: usize,
-    addresses: Option<watch::Receiver<Vec<Address>>>,
-    filtering: bool,
+    alchemy: Option<AlchemyPending>,
     silence: Option<Duration>,
     heard: Instant,
     live: Vec<Subscribed>,
@@ -68,15 +86,17 @@ impl<N: Network> Session<N> {
         provider: DynProvider<N>,
         seen: Arc<Mutex<Seen>>,
         max_in_flight: usize,
-        addresses: Option<watch::Receiver<Vec<Address>>>,
+        subscription: MempoolSubscription,
         silence: Option<Duration>,
     ) -> Result<Self, CollectorError> {
         let mut session = Self {
             provider,
             seen,
             max_in_flight,
-            filtering: addresses.is_some(),
-            addresses,
+            alchemy: match subscription {
+                MempoolSubscription::Standard => None,
+                MempoolSubscription::Alchemy(alchemy) => Some(alchemy),
+            },
             silence,
             heard: Instant::now(),
             live: Vec::new(),
@@ -84,7 +104,7 @@ impl<N: Network> Session<N> {
             arrivals: SelectAll::new(),
         };
 
-        session.follow_addresses().await?;
+        session.follow_lists().await?;
         session.heard = Instant::now();
         Ok(session)
     }
@@ -97,12 +117,14 @@ impl<N: Network> Session<N> {
         let limit = session.silence;
         let deadline = limit.and_then(|limit| session.heard.checked_add(limit));
 
+        let (from, to) = match &mut session.alchemy {
+            Some(alchemy) => (alchemy.from.as_mut(), alchemy.to.as_mut()),
+            None => (None, None),
+        };
+
         tokio::select! {
-            changed = changed(&mut session.addresses) => {
-                // A dropped sender freezes the last list
-                if changed.is_err() {
-                    session.addresses = None;
-                } else if let Err(err) = session.follow_addresses().await {
+            () = async { tokio::select! { () = changed(from) => {}, () = changed(to) => {} } } => {
+                if let Err(err) = session.follow_lists().await {
                     return Some((Err(err), None));
                 }
                 Some((Ok(None), Some(session)))
@@ -127,13 +149,13 @@ impl<N: Network> Session<N> {
         }
     }
 
-    /// Switches to the subscriptions the current address list asks for.
-    async fn follow_addresses(&mut self) -> Result<(), CollectorError> {
+    /// Switches to the subscriptions the current address lists ask for.
+    async fn follow_lists(&mut self) -> Result<(), CollectorError> {
         let wanted = self.wanted();
         let switched = match self.switch_to(wanted).await {
-            Err(err) if err.as_error_resp().is_some() && self.filtering => {
+            Err(err) if err.as_error_resp().is_some() && self.alchemy.is_some() => {
                 let err = redact(err);
-                tracing::warn!(error = %err, "filtered subscription rejected, using all pending hashes");
+                tracing::warn!(error = %err, "alchemy subscription rejected, using all pending hashes");
                 self.switch_to(vec![Source::Hashes]).await
             }
             switched => switched,
@@ -142,19 +164,24 @@ impl<N: Network> Session<N> {
     }
 
     fn wanted(&mut self) -> Vec<Source> {
-        let mut list = self
-            .addresses
-            .as_mut()
-            .map(|addresses| addresses.borrow_and_update().clone())
-            .unwrap_or_default();
-        list.sort_unstable();
-        list.dedup();
+        let Some(alchemy) = &mut self.alchemy else {
+            return vec![Source::Hashes];
+        };
+        if alchemy.from.is_none() && alchemy.to.is_none() {
+            return vec![Source::Alchemy(Filter::default())];
+        }
 
-        if list.is_empty() {
+        let from = current(alchemy.from.as_mut()).into_iter().map(Entry::From);
+        let to = current(alchemy.to.as_mut()).into_iter().map(Entry::To);
+        let entries: Vec<Entry> = from.chain(to).collect();
+
+        if entries.is_empty() {
             return vec![Source::Hashes];
         }
-        list.chunks(MAX_ADDRESSES)
-            .map(|chunk| Source::AlchemyTo(chunk.to_vec()))
+        // The lists match with OR, so any split into subscriptions matches the same transactions
+        entries
+            .chunks(MAX_ADDRESSES)
+            .map(|chunk| Source::Alchemy(Filter::of(chunk)))
             .collect()
     }
 
@@ -189,9 +216,9 @@ impl<N: Network> Session<N> {
 
     async fn subscribe(&mut self, source: Source) -> TransportResult<()> {
         let generation = self.opened;
-        let (id, arrivals) = match &source {
+        let Opened { id, arrivals } = match &source {
             Source::Hashes => self.subscribe_hashes().await?,
-            Source::AlchemyTo(addresses) => self.subscribe_alchemy(addresses).await?,
+            Source::Alchemy(filter) => self.subscribe_alchemy(filter).await?,
         };
 
         let closed = stream::once(future::ready(Arrival::Closed(generation)));
@@ -205,22 +232,58 @@ impl<N: Network> Session<N> {
         Ok(())
     }
 
-    async fn subscribe_hashes(
-        &mut self,
-    ) -> TransportResult<(B256, BoxStream<'static, Arrival<Transaction<N>>>)> {
+    async fn subscribe_hashes(&mut self) -> TransportResult<Opened<N>> {
         let request = self.provider.subscribe_pending_transactions();
-        let subscription = if self.filtering {
+        let subscription = if self.alchemy.is_some() {
             request.channel_size(HASH_BUFFER).await?
         } else {
             request.await?
         };
         let id = *subscription.local_id();
 
+        let arrivals = self.load_all(subscription.into_stream().boxed());
+        Ok(Opened { id, arrivals })
+    }
+
+    async fn subscribe_alchemy(&mut self, filter: &Filter) -> TransportResult<Opened<N>> {
+        let hashes_only = self.alchemy.as_ref().is_some_and(|a| a.hashes_only);
+        let params = ("alchemy_pendingTransactions", filter.params(hashes_only));
+
+        if hashes_only {
+            let subscription = self
+                .provider
+                .subscribe::<_, TxHash>(params)
+                .channel_size(HASH_BUFFER)
+                .await?;
+            let id = *subscription.local_id();
+            let arrivals = self.load_all(subscription.into_stream().boxed());
+            return Ok(Opened { id, arrivals });
+        }
+
+        let subscription = self
+            .provider
+            .subscribe::<_, Value>(params)
+            .channel_size(FULL_BUFFER)
+            .await?;
+        let id = *subscription.local_id();
+
+        let seen = Arc::clone(&self.seen);
+        let arrivals = subscription.into_stream().map(move |value| {
+            let fresh = decode::<N>(value).filter(|tx| first_delivery(&seen, tx.hash));
+            Arrival::Heard(fresh)
+        });
+        Ok(Opened {
+            id,
+            arrivals: arrivals.boxed(),
+        })
+    }
+
+    /// Loads the transaction of every new hash.
+    fn load_all(&self, hashes: BoxStream<'static, TxHash>) -> Arrivals<N> {
         let provider = self.provider.clone();
         let seen = Arc::clone(&self.seen);
         let delivered = Arc::clone(&self.seen);
-        let arrivals = subscription
-            .into_stream()
+        hashes
             .map(move |hash| {
                 let fresh = first_sighting(&seen, hash);
                 let provider = provider.clone();
@@ -235,39 +298,58 @@ impl<N: Network> Session<N> {
             .buffer_unordered(self.max_in_flight)
             .map(move |loaded| {
                 Arrival::Heard(loaded.filter(|tx| first_delivery(&delivered, tx.hash)))
-            });
-        Ok((id, arrivals.boxed()))
-    }
-
-    async fn subscribe_alchemy(
-        &mut self,
-        addresses: &[Address],
-    ) -> TransportResult<(B256, BoxStream<'static, Arrival<Transaction<N>>>)> {
-        let filter = json!({ "toAddress": addresses, "hashesOnly": false });
-        let subscription = self
-            .provider
-            .subscribe::<_, Value>(("alchemy_pendingTransactions", filter))
-            .channel_size(FULL_BUFFER)
-            .await?;
-        let id = *subscription.local_id();
-
-        let seen = Arc::clone(&self.seen);
-        let arrivals = subscription.into_stream().map(move |value| {
-            let fresh = decode::<N>(value).filter(|tx| first_delivery(&seen, tx.hash));
-            Arrival::Heard(fresh)
-        });
-        Ok((id, arrivals.boxed()))
+            })
+            .boxed()
     }
 }
 
-/// Resolves when the sender published a new list, never without a list.
-async fn changed(
-    addresses: &mut Option<watch::Receiver<Vec<Address>>>,
-) -> Result<(), watch::error::RecvError> {
-    match addresses {
-        Some(addresses) => addresses.changed().await,
-        None => future::pending().await,
+impl Filter {
+    fn of(entries: &[Entry]) -> Self {
+        let from = entries.iter().filter_map(|entry| match entry {
+            Entry::From(address) => Some(*address),
+            Entry::To(_) => None,
+        });
+        let to = entries.iter().filter_map(|entry| match entry {
+            Entry::To(address) => Some(*address),
+            Entry::From(_) => None,
+        });
+        Self {
+            from: from.collect(),
+            to: to.collect(),
+        }
     }
+
+    /// An empty list is left out, Alchemy does not document what an empty array matches.
+    fn params(&self, hashes_only: bool) -> Value {
+        let lists = [("fromAddress", &self.from), ("toAddress", &self.to)];
+        let mut params: Map<String, Value> = lists
+            .into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(key, list)| (key.to_owned(), json!(list)))
+            .collect();
+        params.insert("hashesOnly".to_owned(), Value::Bool(hashes_only));
+        Value::Object(params)
+    }
+}
+
+/// The addresses of a list, sorted and without duplicates.
+fn current(list: Option<&mut AddressList>) -> Vec<Address> {
+    let mut addresses = list
+        .map(|list| list.0.borrow_and_update().clone())
+        .unwrap_or_default();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+/// Resolves when a new list was published, never for a fixed or absent one.
+async fn changed(list: Option<&mut AddressList>) {
+    if let Some(list) = list
+        && list.0.changed().await.is_ok()
+    {
+        return;
+    }
+    future::pending().await
 }
 
 fn first_sighting(seen: &Mutex<Seen>, hash: TxHash) -> bool {

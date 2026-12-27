@@ -138,7 +138,7 @@ anvil --block-time 1 & RPC_WS=ws://127.0.0.1:8545 cargo run --example block_logg
 | (core) | engine, traits, `IntervalCollector`, `ChannelCollector`, `MapCollector`, `PrintExecutor`, `NoopExecutor`, `LogNotifier`, `QueuedNotifier`, backoff | always |
 | `evm-alloy1` | `botwright::eth` on alloy 1.x: block, log, full-block and polling collectors, transaction executors | yes |
 | `evm-alloy2` | the same on alloy 2.x; excludes `evm-alloy1` | no |
-| `mempool` | `MempoolCollector`, optionally filtered by Alchemy | no |
+| `mempool` | `MempoolCollector`, with a standard or an Alchemy subscription | no |
 | `hypersync` | `HyperSyncBackfill` for `LogCollector` | no |
 | `bundles` | `BundleExecutor` (`eth_sendBundle`) | no |
 | `telegram` | `TelegramNotifier` | no |

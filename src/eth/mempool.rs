@@ -5,33 +5,33 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::{StreamExt, TryStream, stream};
-use lru::LruCache;
-use tokio::sync::watch;
-
 use super::ProviderSource;
 use super::alloy::network::{Ethereum, Network};
-use super::alloy::primitives::{Address, TxHash};
+use super::alloy::primitives::TxHash;
 use super::alloy::providers::Provider;
 use crate::{Collector, CollectorError, Item};
+use futures::{StreamExt, TryStream, stream};
+use lru::LruCache;
 
 mod session;
+mod subscription;
 
 use session::{Seen, Session};
+pub use subscription::{AddressList, AlchemyPending, MempoolSubscription};
 
 /// A transaction seen in the mempool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingTransaction<T> {
     /// Transaction hash.
     pub hash: TxHash,
-    /// The transaction as returned by `eth_getTransactionByHash` or the filtered subscription.
+    /// The transaction as returned by `eth_getTransactionByHash` or Alchemy's subscription.
     pub transaction: T,
 }
 
 /// Subscribes to `newPendingTransactions` and loads every transaction with
 /// `eth_getTransactionByHash`, up to `max_in_flight` at a time. Transactions that are already gone
-/// (`null`) are skipped; an LRU cache drops hashes seen before. On Alchemy,
-/// [`alchemy_to_addresses`](Self::alchemy_to_addresses) filters at the provider instead.
+/// (`null`) are skipped; an LRU cache drops hashes seen before. This is the default of
+/// [`subscription`](Self::subscription), which can select a provider-side filter instead.
 ///
 /// Implements `Collector<E>` for every `E: From<PendingTransaction<N::TransactionResponse>>`.
 /// Worth it on chains with a public mempool, not on sequencer chains.
@@ -40,7 +40,7 @@ pub struct MempoolCollector<N: Network = Ethereum> {
     source: ProviderSource<N>,
     max_in_flight: usize,
     seen: Arc<Mutex<Seen>>,
-    alchemy_to: Option<watch::Receiver<Vec<Address>>>,
+    subscription: MempoolSubscription,
     silence_timeout: Option<Duration>,
 }
 
@@ -50,6 +50,7 @@ impl<N: Network> fmt::Debug for MempoolCollector<N> {
             .field("name", &self.name)
             .field("source", &self.source)
             .field("max_in_flight", &self.max_in_flight)
+            .field("subscription", &self.subscription)
             .field("silence_timeout", &self.silence_timeout)
             .finish_non_exhaustive()
     }
@@ -57,7 +58,7 @@ impl<N: Network> fmt::Debug for MempoolCollector<N> {
 
 const DEFAULT_SEEN: NonZeroUsize = NonZeroUsize::new(65_536).expect("non-zero");
 
-const DEFAULT_FILTERED_SILENCE: Duration = Duration::from_secs(300);
+const DEFAULT_ALCHEMY_SILENCE: Duration = Duration::from_secs(300);
 
 impl MempoolCollector<Ethereum> {
     /// Opens a fresh WebSocket connection on every connect; for other networks use
@@ -80,7 +81,7 @@ impl<N: Network> MempoolCollector<N> {
             source,
             max_in_flight: 256,
             seen: Arc::new(Mutex::new(LruCache::new(DEFAULT_SEEN))),
-            alchemy_to: None,
+            subscription: MempoolSubscription::Standard,
             silence_timeout: None,
         }
     }
@@ -99,26 +100,15 @@ impl<N: Network> MempoolCollector<N> {
         }
     }
 
-    /// Alchemy only: receive just the transactions sent to these addresses, through
-    /// `alchemy_pendingTransactions` with `toAddress` and full transaction bodies.
-    ///
-    /// - While the list is empty, the plain `newPendingTransactions` subscription is used.
-    /// - More than 1000 addresses are split over several subscriptions.
-    /// - On a change the new subscriptions are opened before the old ones are closed.
-    /// - If the node rejects the subscription, a warning is logged and the plain subscription is
-    ///   used until the next change of the list or the next reconnect.
-    /// - [`silence_timeout`](Self::silence_timeout) defaults to 5 minutes.
-    ///
-    /// Use it with [`ws`](Self::ws): alloy shares equal subscriptions within one provider, so
-    /// closing one here would also close it for other users of a shared provider.
-    pub fn alchemy_to_addresses(mut self, addresses: watch::Receiver<Vec<Address>>) -> Self {
-        self.alchemy_to = Some(addresses);
+    /// Selects what is subscribed, default [`MempoolSubscription::Standard`].
+    pub fn subscription(mut self, subscription: MempoolSubscription) -> Self {
+        self.subscription = subscription;
         self
     }
 
     /// Ends the stream with an error, so that the engine reconnects, when no subscription sends
-    /// anything for `limit`. Off by default, 5 minutes with
-    /// [`alchemy_to_addresses`](Self::alchemy_to_addresses).
+    /// anything for `limit`. By default off for
+    /// [`MempoolSubscription::Standard`] and 5 minutes for [`MempoolSubscription::Alchemy`].
     pub fn silence_timeout(mut self, limit: Duration) -> Self {
         self.silence_timeout = Some(limit);
         self
@@ -143,12 +133,15 @@ where
         impl TryStream<Ok = Item<E, ()>, Error = CollectorError> + Send + 'static,
         CollectorError,
     > {
-        let default_silence = self.alchemy_to.as_ref().map(|_| DEFAULT_FILTERED_SILENCE);
+        let default_silence = match self.subscription {
+            MempoolSubscription::Standard => None,
+            MempoolSubscription::Alchemy(_) => Some(DEFAULT_ALCHEMY_SILENCE),
+        };
         let session = Session::open(
             self.source.connect().await?,
             Arc::clone(&self.seen),
             self.max_in_flight,
-            self.alchemy_to.clone(),
+            self.subscription.clone(),
             self.silence_timeout.or(default_silence),
         )
         .await?;

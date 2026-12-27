@@ -1,4 +1,4 @@
-//! The Alchemy-filtered mempool collector against a local node that the test scripts.
+//! The mempool collector on Alchemy's subscription against a local node that the test scripts.
 
 #![cfg(all(
     feature = "mempool",
@@ -8,7 +8,9 @@
 use std::time::Duration;
 
 use botwright::eth::alloy::primitives::{Address, B256};
-use botwright::eth::{MempoolCollector, PendingTransaction, Transaction};
+use botwright::eth::{
+    AlchemyPending, MempoolCollector, MempoolSubscription, PendingTransaction, Transaction,
+};
 use botwright::{Collector, Item};
 use futures::{SinkExt, StreamExt, TryStreamExt, future, stream};
 use serde_json::{Value, json};
@@ -25,7 +27,7 @@ const QUIET: Duration = Duration::from_millis(300);
 async fn switches_subscriptions_without_gap_or_duplicate() {
     let (mut node, url) = Node::start().await;
     let (list, addresses) = watch::channel(Vec::new());
-    let mut seen = run(MempoolCollector::ws("mempool", url).alchemy_to_addresses(addresses));
+    let mut seen = run(alchemy(url, AlchemyPending::new().to_addresses(addresses)));
 
     let hashes = node.expect("eth_subscribe").await;
     assert_eq!(hashes["params"], json!(["newPendingTransactions"]));
@@ -37,7 +39,7 @@ async fn switches_subscriptions_without_gap_or_duplicate() {
     // A hash announced while the filtered subscription is still opening
     list.send(vec![address(1)]).unwrap();
     let filtered = node.expect("eth_subscribe").await;
-    assert_eq!(filtered["params"], alchemy(&[address(1)]));
+    assert_eq!(filtered["params"], to_filter(&[address(1)]));
     node.push("0xa", json!(hash(2)));
     node.reply(&filtered, json!("0xb"));
     assert_eq!(
@@ -52,7 +54,7 @@ async fn switches_subscriptions_without_gap_or_duplicate() {
     // A transaction announced by both the old and the new filtered subscription
     list.send(vec![address(2), address(1)]).unwrap();
     let wider = node.expect("eth_subscribe").await;
-    assert_eq!(wider["params"], alchemy(&[address(1), address(2)]));
+    assert_eq!(wider["params"], to_filter(&[address(1), address(2)]));
     node.push("0xb", transaction(4));
     node.reply(&wider, json!("0xc"));
     assert_eq!(
@@ -80,7 +82,7 @@ async fn splits_the_list_and_keeps_unchanged_parts_open() {
     let (mut node, url) = Node::start().await;
     let all: Vec<Address> = (1..=2500).map(address).collect();
     let (list, addresses) = watch::channel(all.clone());
-    let mut seen = run(MempoolCollector::ws("mempool", url).alchemy_to_addresses(addresses));
+    let mut seen = run(alchemy(url, AlchemyPending::new().to_addresses(addresses)));
 
     let ids = ["0x1", "0x2", "0x3"];
     let opened: Vec<Value> = stream::iter(ids)
@@ -95,7 +97,7 @@ async fn splits_the_list_and_keeps_unchanged_parts_open() {
         )
         .await
         .1;
-    let chunks: Vec<Value> = all.chunks(1000).map(alchemy).collect();
+    let chunks: Vec<Value> = all.chunks(1000).map(to_filter).collect();
     assert_eq!(opened, chunks);
 
     ids.iter()
@@ -106,7 +108,7 @@ async fn splits_the_list_and_keeps_unchanged_parts_open() {
     let grown: Vec<Address> = (1..=2501).map(address).collect();
     list.send(grown.clone()).unwrap();
     let last = node.expect("eth_subscribe").await;
-    assert_eq!(last["params"], alchemy(&grown[2000..]));
+    assert_eq!(last["params"], to_filter(&grown[2000..]));
     node.reply(&last, json!("0x4"));
     assert_eq!(
         node.expect("eth_unsubscribe").await["params"],
@@ -118,7 +120,7 @@ async fn splits_the_list_and_keeps_unchanged_parts_open() {
 async fn rejected_filter_falls_back_to_hashes() {
     let (mut node, url) = Node::start().await;
     let (_list, addresses) = watch::channel(vec![address(1)]);
-    let mut seen = run(MempoolCollector::ws("mempool", url).alchemy_to_addresses(addresses));
+    let mut seen = run(alchemy(url, AlchemyPending::new().to_addresses(addresses)));
 
     let filtered = node.expect("eth_subscribe").await;
     node.reject(&filtered);
@@ -147,12 +149,84 @@ async fn silent_subscription_ends_the_stream_with_an_error() {
 async fn filtered_stream_ends_when_the_connection_breaks() {
     let (mut node, url) = Node::start().await;
     let (_list, addresses) = watch::channel(vec![address(1)]);
-    let mut seen = run(MempoolCollector::ws("mempool", url).alchemy_to_addresses(addresses));
+    let mut seen = run(alchemy(url, AlchemyPending::new().to_addresses(addresses)));
 
     let filtered = node.expect("eth_subscribe").await;
     node.reply(&filtered, json!("0xa"));
     drop(node);
     assert!(timeout(TIMEOUT, seen.recv()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn both_lists_share_the_limit_of_one_subscription() {
+    let (mut node, url) = Node::start().await;
+    let from: Vec<Address> = (1..=600).map(address).collect();
+    let (list, to) = watch::channel(Vec::new());
+    let options = AlchemyPending::new()
+        .from_addresses(from.clone())
+        .to_addresses(to);
+    let mut seen = run(alchemy(url, options));
+
+    // The empty `to` list is left out of the filter
+    let first = node.expect("eth_subscribe").await;
+    assert_eq!(first["params"], filter(json!({"fromAddress": from})));
+    node.reply(&first, json!("0x1"));
+
+    let to: Vec<Address> = (1001..=1600).map(address).collect();
+    list.send(to.clone()).unwrap();
+    let senders = node.expect("eth_subscribe").await;
+    let params = json!({"fromAddress": from, "toAddress": to[..400]});
+    assert_eq!(senders["params"], filter(params));
+    node.reply(&senders, json!("0x2"));
+    let rest = node.expect("eth_subscribe").await;
+    assert_eq!(rest["params"], to_filter(&to[400..]));
+    node.reply(&rest, json!("0x3"));
+    assert_eq!(
+        node.expect("eth_unsubscribe").await["params"],
+        json!(["0x1"])
+    );
+
+    // One transaction matching both parts
+    node.push("0x2", transaction(1));
+    node.push("0x3", transaction(1));
+    node.push("0x3", transaction(2));
+    assert_eq!(delivered(&mut seen, 2).await, [hash(1), hash(2)]);
+    assert!(timeout(QUIET, seen.recv()).await.is_err());
+}
+
+#[tokio::test]
+async fn hashes_only_loads_every_transaction_once() {
+    let (mut node, url) = Node::start().await;
+    let options = AlchemyPending::new()
+        .from_addresses(vec![address(1)])
+        .hashes_only(true);
+    let mut seen = run(alchemy(url, options));
+
+    let subscribed = node.expect("eth_subscribe").await;
+    let params = json!({"fromAddress": [address(1)], "hashesOnly": true});
+    assert_eq!(
+        subscribed["params"],
+        json!(["alchemy_pendingTransactions", params])
+    );
+    node.reply(&subscribed, json!("0x1"));
+    node.push("0x1", json!(hash(1)));
+    node.load(1).await;
+    node.push("0x1", json!(hash(1)));
+    node.push("0x1", json!(hash(2)));
+    node.load(2).await;
+    assert_eq!(delivered(&mut seen, 2).await, [hash(1), hash(2)]);
+}
+
+#[tokio::test]
+async fn without_lists_everything_is_subscribed() {
+    let (mut node, url) = Node::start().await;
+    let mut seen = run(alchemy(url, AlchemyPending::new()));
+
+    let subscribed = node.expect("eth_subscribe").await;
+    assert_eq!(subscribed["params"], filter(json!({})));
+    node.reply(&subscribed, json!("0x1"));
+    node.push("0x1", transaction(1));
+    assert_eq!(delivered(&mut seen, 1).await, [hash(1)]);
 }
 
 type Delivered = mpsc::UnboundedReceiver<Result<B256, String>>;
@@ -270,8 +344,18 @@ fn address(n: u64) -> Address {
     Address::left_padding_from(&n.to_be_bytes())
 }
 
-fn alchemy(to: &[Address]) -> Value {
-    json!(["alchemy_pendingTransactions", {"toAddress": to, "hashesOnly": false}])
+fn alchemy(url: String, options: AlchemyPending) -> MempoolCollector {
+    MempoolCollector::ws("mempool", url).subscription(MempoolSubscription::Alchemy(options))
+}
+
+/// The params of a subscription with full bodies.
+fn filter(mut lists: Value) -> Value {
+    lists["hashesOnly"] = json!(false);
+    json!(["alchemy_pendingTransactions", lists])
+}
+
+fn to_filter(to: &[Address]) -> Value {
+    filter(json!({"toAddress": to}))
 }
 
 fn transaction(n: u64) -> Value {

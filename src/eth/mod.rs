@@ -56,7 +56,9 @@ pub use hypersync_client::{
 };
 pub use logs::{LogBackfill, LogCollector, LogCursor, LogEvent, RpcBackfill};
 #[cfg(feature = "mempool")]
-pub use mempool::{MempoolCollector, PendingTransaction};
+pub use mempool::{
+    AddressList, AlchemyPending, MempoolCollector, MempoolSubscription, PendingTransaction,
+};
 pub use source::{NoReconnect, ProviderSource};
 pub use tx::{
     RawTransactionAction, RawTransactionExecutor, TransactionAction, TransactionExecutor,
